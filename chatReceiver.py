@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import signal
 import socket
 import sys
 import time
@@ -14,6 +15,7 @@ TWITCH_IRC_HOST = "irc.chat.twitch.tv"
 TWITCH_IRC_PORT = 6667
 READ_BUFFER_SIZE = 4096
 RECONNECT_DELAY_SECONDS = 10
+SOCKET_TIMEOUT_SECONDS = 1
 
 
 @dataclass
@@ -21,7 +23,7 @@ class BotConfig:
     username: str
     oauth_token: str
     channel: str
-    target_username: str
+    target_usernames: dict
     response_message: str
     cooldown_file: Path
     cooldown_reset_hour: int
@@ -34,7 +36,12 @@ class BotConfig:
         username = os.getenv("TWITCH_BOT_USERNAME", "").strip()
         oauth_token = os.getenv("TWITCH_BOT_OAUTH_TOKEN", "").strip()
         channel = os.getenv("TWITCH_CHANNEL", "").strip().lstrip("#")
-        target_username = os.getenv("TWITCH_TARGET_USERNAME", "").strip().lower()
+        target_usernames = {
+            name.strip().lower()
+            for name in os.getenv("TWITCH_TARGET_USERNAMES", "").split(",")
+            if name.strip()
+        }
+
         response_message = os.getenv("TWITCH_RESPONSE_MESSAGE", "").strip()
         cooldown_path = os.getenv("TWITCH_COOLDOWN_FILE", "cooldown_state.json").strip()
         cooldown_reset_hour = os.getenv("TWITCH_COOLDOWN_RESET_HOUR", "0").strip()
@@ -46,7 +53,7 @@ class BotConfig:
                 ("TWITCH_BOT_USERNAME", username),
                 ("TWITCH_BOT_OAUTH_TOKEN", oauth_token),
                 ("TWITCH_CHANNEL", channel),
-                ("TWITCH_TARGET_USERNAME", target_username),
+                ("TWITCH_TARGET_USERNAME", target_usernames),
                 ("TWITCH_RESPONSE_MESSAGE", response_message),
             ]
             if not value
@@ -74,7 +81,7 @@ class BotConfig:
             username=username,
             oauth_token=oauth_token,
             channel=channel,
-            target_username=target_username,
+            target_usernames=target_usernames,
             response_message=response_message,
             cooldown_file=Path(cooldown_path),
             cooldown_reset_hour=reset_hour,
@@ -131,10 +138,22 @@ class TwitchChatBot:
             config.cooldown_reset_minute,
         )
         self.sock: Optional[socket.socket] = None
+        self.should_stop = False
+
+    def shutdown(self) -> None:
+        logging.info("Shutting down bot.")
+        self.should_stop = True
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
 
     def connect(self) -> None:
         logging.info("Connecting to Twitch IRC as %s", self.config.username)
         self.sock = socket.socket()
+        self.sock.settimeout(SOCKET_TIMEOUT_SECONDS)
         self.sock.connect((TWITCH_IRC_HOST, TWITCH_IRC_PORT))
 
         self._send_raw(f"PASS {self.config.oauth_token}")
@@ -145,13 +164,20 @@ class TwitchChatBot:
         logging.info("Joined #%s", self.config.channel)
 
     def run_forever(self) -> None:
-        while True:
+        while not self.should_stop:
             try:
                 self.connect()
                 self._listen_loop()
             except KeyboardInterrupt:
-                logging.info("Shutting down bot.")
+                self.shutdown()
                 return
+            except socket.timeout:
+                continue
+            except OSError as exc:
+                if self.should_stop:
+                    return
+                logging.exception("Socket error: %s", exc)
+                time.sleep(RECONNECT_DELAY_SECONDS)
             except Exception as exc:
                 logging.exception("Bot disconnected: %s", exc)
                 time.sleep(RECONNECT_DELAY_SECONDS)
@@ -168,8 +194,12 @@ class TwitchChatBot:
             raise RuntimeError("Socket is not connected.")
 
         buffer = ""
-        while True:
-            data = self.sock.recv(READ_BUFFER_SIZE)
+        while not self.should_stop:
+            try:
+                data = self.sock.recv(READ_BUFFER_SIZE)
+            except socket.timeout:
+                continue
+
             if not data:
                 raise ConnectionError("Connection closed by Twitch.")
 
@@ -194,20 +224,25 @@ class TwitchChatBot:
         self._handle_chat_message(sender=sender, channel=channel, text=text)
 
     def _handle_chat_message(self, sender: str, channel: str, text: str) -> None:
-        rule_name = f"user:{self.config.target_username}"
-        if sender.lower() != self.config.target_username:
+        rule_name = f"user:{sender.lower()}"
+        if sender.lower() not in self.config.target_usernames:
             return
 
         if self.cooldown_store.already_triggered_today(rule_name):
             logging.info("Cooldown already used today for %s", sender)
             return
-
-        self.send_chat_message(channel, rule_name, self.config.response_message)
+        
+        self.send_chat_message(channel, sender, self.config.response_message)
         self.cooldown_store.mark_triggered_today(rule_name)
         logging.info("Sent configured response after message from %s", sender)
 
-    def send_chat_message(self, channel: str, message: str) -> None:
-        self._send_raw(f"PRIVMSG #{channel} :{message}")
+    def send_chat_message(self, channel: str, target: str, message: str) -> None:
+        if target.lower() == "":
+            outgoing_message = "" + message
+        else:
+            outgoing_message = target + " " + message
+
+        self._send_raw(f"PRIVMSG #{channel} :{outgoing_message}")
 
     def _send_raw(self, message: str) -> None:
         if self.sock is None:
@@ -266,6 +301,11 @@ def main() -> int:
         return 1
 
     bot = TwitchChatBot(config)
+
+    def handle_sigint(signum, frame) -> None:
+        bot.shutdown()
+
+    signal.signal(signal.SIGINT, handle_sigint)
     bot.run_forever()
     return 0
 
